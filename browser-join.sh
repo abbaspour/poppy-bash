@@ -18,9 +18,9 @@
 #      website sees this Session, and as a guest or as the User.
 # The code is read from the page and sent to /authorize inside this script, and never printed:
 # the code is a credential for the Session (section 10.2). Only a page the agent's own browser loaded
-# from the endpoint is a source for a code (section 6); the browser is Chrome, started with its own
-# profile under .state/ and driven over the DevTools protocol on this machine (lib/cdp.py).
-# It stays open afterwards, joined, for the agent to browse with.
+# from the endpoint is a source for a code (section 6); the browser is Chrome or Firefox, started with
+# its own profile under .state/ and driven on this machine (lib/cdp.py): Chrome over the DevTools
+# protocol, Firefox over WebDriver BiDi. It stays open afterwards, joined, for the agent to browse with.
 #
 # Exit codes: 3 a dependency is missing, 10-12 and 20-23 and 29 as poppy-curl.sh (Session and
 # sign-in errors at /authorize), 2 the Company offers no browser join, 30 the browser couldn't
@@ -48,18 +48,19 @@ USAGE: $0 [-e env] [-d domain] [-u user] [-s sid] [-g] [-P port] [-H] [-B browse
         -u user        # local User (default POPPY_USER=${POPPY_USER})
         -s sid         # the Session to join (default: the current one; a new one is started if there is none)
         -g             # join signed out, as a guest. Without it the join is signed in and needs sign-in.sh first
-        -P port        # the browser's DevTools port on this machine (default POPPY_BROWSER_PORT=${POPPY_BROWSER_PORT})
+        -P port        # the browser's remote debugging port on this machine (default POPPY_BROWSER_PORT=${POPPY_BROWSER_PORT})
         -H             # start the browser headless
-        -B browser     # the browser to start (default POPPY_BROWSER, or the first Chrome or Chromium found)
+        -B browser     # the browser to start: Chrome, Chromium or Firefox (default POPPY_BROWSER, or the first Chrome or Chromium found)
         -w seconds     # how long to wait for the join to end in a login to the website (default 30)
         -h|?           # usage
         -v             # verbose: print each step on stderr
 
-A browser already listening on the port is used as it is. It must be the agent's own browser, never
-the User's (section 6).
+A browser already listening on the port is used as it is, unless -B or POPPY_BROWSER asks for the
+other kind (Chrome or Firefox). It must be the agent's own browser, never the User's (section 6).
 
 eg,
      $0 -d shop.example.com -g                # a guest join
+     $0 -d shop.example.com -g -B ~/Applications/Firefox.app/Contents/MacOS/firefox
      sign-in.sh -d shop.example.com -s orders:read,poppy:browser-sign-in && $0 -d shop.example.com
 END
     exit "$1"
@@ -158,9 +159,29 @@ fi
 readonly token expected_kind
 
 # --- the agent's own browser ---
-readonly debug_url="http://127.0.0.1:${POPPY_BROWSER_PORT}"
+# localhost, not 127.0.0.1: Firefox may listen on ::1 only
+readonly debug_url="http://localhost:${POPPY_BROWSER_PORT}"
 
-function browser_up() { curl -sf --max-time 2 "${debug_url}/json/version" >/dev/null 2>&1; }
+# the protocol a browser binary speaks: bidi for Firefox, cdp for Chrome and Chromium
+function browser_protocol() {
+    [[ $(basename "$1" | tr '[:upper:]' '[:lower:]') == *firefox* ]] && echo bidi || echo cdp
+}
+
+# the protocol of the browser listening on the port, if any: cdp when /json/version answers as
+# Chrome does, bidi when anything else answers there (Firefox serves only /session)
+function running_protocol() {
+    local version code
+    if version=$(curl -sf --max-time 2 "${debug_url}/json/version" 2>/dev/null) &&
+        jq -e '.webSocketDebuggerUrl and ((.Browser // "") | startswith("Firefox") | not)' <<<"${version}" >/dev/null 2>&1; then
+        echo cdp
+        return 0
+    fi
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "${debug_url}/session" 2>/dev/null) || true
+    [[ -n ${code} && ${code} != 000 ]] && { echo bidi; return 0; }
+    return 1
+}
+
+function protocol_name() { [[ $1 == bidi ]] && echo Firefox || echo Chrome; }
 
 function find_browser() {
     local c
@@ -175,34 +196,169 @@ function find_browser() {
     return 1
 }
 
-if browser_up; then
-    step "using the browser already listening on ${debug_url}"
+# user.js lines that send Firefox through PROXY, as curl goes (lib/common.sh); with no PROXY,
+# Firefox's default: the system's settings. Every proxy pref is set each time, so none is left
+# over from an earlier PROXY. Loopback is never proxied (network.proxy.allow_hijacking_localhost).
+function firefox_proxy_prefs() {
+    local scheme host port http='' socks='' version=5 dns=false
+    if [[ -z ${PROXY} ]]; then
+        echo 'user_pref("network.proxy.type", 5);'
+        return 0
+    fi
+    if [[ ! ${PROXY} =~ ^([A-Za-z0-9]+)://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\]):([0-9]+)/?$ ]]; then
+        echo >&2 "ERROR: Firefox can't use PROXY=${PROXY}: it takes scheme://host:port, with no user name or password"
+        return 1
+    fi
+    scheme=$(tr '[:upper:]' '[:lower:]' <<<"${BASH_REMATCH[1]}")
+    host=${BASH_REMATCH[2]#[}
+    host=${host%]}
+    port=${BASH_REMATCH[3]}
+    case ${scheme} in
+    socks5h) socks=${host} dns=true ;;
+    socks5) socks=${host} ;;
+    socks4a) socks=${host} version=4 dns=true ;;
+    socks4) socks=${host} version=4 ;;
+    http) http=${host} ;;
+    *) echo >&2 "ERROR: Firefox can't use a ${scheme}:// proxy (PROXY=${PROXY}); use socks5h, socks5, socks4a, socks4 or http"
+       return 1 ;;
+    esac
+    cat <<EOL
+user_pref("network.proxy.type", 1);
+user_pref("network.proxy.socks", "${socks}");
+user_pref("network.proxy.socks_port", $([[ -n ${socks} ]] && echo "${port}" || echo 0));
+user_pref("network.proxy.socks_version", ${version});
+user_pref("network.proxy.socks_remote_dns", ${dns});
+user_pref("network.proxy.socks5_remote_dns", ${dns});
+user_pref("network.proxy.http", "${http}");
+user_pref("network.proxy.http_port", $([[ -n ${http} ]] && echo "${port}" || echo 0));
+user_pref("network.proxy.ssl", "${http}");
+user_pref("network.proxy.ssl_port", $([[ -n ${http} ]] && echo "${port}" || echo 0));
+user_pref("network.proxy.share_proxy_settings", $([[ -n ${http} ]] && echo true || echo false));
+user_pref("network.proxy.failover_direct", false);
+EOL
+}
+
+# the protocol of the browser asked for with -B or POPPY_BROWSER, if one was
+declare wanted=''
+[[ -n ${POPPY_BROWSER} ]] && wanted=$(browser_protocol "${POPPY_BROWSER}")
+readonly wanted
+
+declare protocol=''
+if protocol=$(running_protocol); then
+    if [[ -n ${wanted} && ${wanted} != "${protocol}" ]]; then
+        echo >&2 "ERROR: a $(protocol_name "${protocol}") is already listening on ${debug_url}, but $(protocol_name "${wanted}") was asked for (${POPPY_BROWSER})."
+        echo >&2 "       Quit that browser, or give this one another port with -P"
+        exit 30
+    fi
+    step "using the $(protocol_name "${protocol}") already listening on ${debug_url}"
 else
     browser=$(find_browser) || { echo >&2 "ERROR: no Chrome or Chromium found; install one or pass -B"; exit 30; }
-    profile="${POPPY_STATE}/browser/$(slug "${POPPY_USER}")"
+    protocol=$(browser_protocol "${browser}")
     umask 077
-    mkdir -p "${profile}"
+    if [[ ${protocol} == bidi ]]; then
+        profile="${POPPY_STATE}/browser-firefox/$(slug "${POPPY_USER}")"
+        mkdir -p "${profile}"
+        # written on every start, so the proxy follows PROXY in .env: Firefox applies user.js over the
+        # profile's own prefs each time it starts
+        prefs=$(firefox_proxy_prefs) || exit 30
+        cat >"${profile}/user.js" <<EOL
+// written by browser-join.sh on every start of this browser: edits here don't last
+// a fresh profile's first-run pages and prompts would get in the way of the join
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("datareporting.policy.dataSubmissionPolicyBypassNotification", true);
+user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+// the proxy: PROXY in .env, as curl uses it
+${prefs}
+EOL
+        step "Firefox proxy: ${PROXY:-none, the system settings}"
+        declare -a browser_args=(--remote-debugging-port "${POPPY_BROWSER_PORT}" --profile "${profile}" --no-remote about:blank)
+        [[ ${opt_headless} -eq 1 ]] && browser_args=(--headless "${browser_args[@]}")
+    else
+        profile="${POPPY_STATE}/browser/$(slug "${POPPY_USER}")"
+        mkdir -p "${profile}"
+        declare -a browser_args=(--remote-debugging-port="${POPPY_BROWSER_PORT}" --remote-debugging-address=127.0.0.1
+            --user-data-dir="${profile}" --no-first-run --no-default-browser-check about:blank)
+        [[ ${opt_headless} -eq 1 ]] && browser_args=(--headless=new "${browser_args[@]}")
+    fi
     step "starting ${browser} with its own profile ${profile}"
-    declare -a browser_args=(--remote-debugging-port="${POPPY_BROWSER_PORT}" --remote-debugging-address=127.0.0.1
-        --user-data-dir="${profile}" --no-first-run --no-default-browser-check about:blank)
-    [[ ${opt_headless} -eq 1 ]] && browser_args=(--headless=new "${browser_args[@]}")
     nohup "${browser}" "${browser_args[@]}" >"${profile}/browser.log" 2>&1 &
     disown
-    for _ in $(seq 1 40); do browser_up && break; sleep 0.5; done
-    browser_up || { echo >&2 "ERROR: the browser didn't open its DevTools port ${POPPY_BROWSER_PORT}; see ${profile}/browser.log"; exit 30; }
+    for _ in $(seq 1 40); do running_protocol >/dev/null && break; sleep 0.5; done
+    running_protocol >/dev/null ||
+        { echo >&2 "ERROR: the browser didn't open its remote debugging port ${POPPY_BROWSER_PORT}; see ${profile}/browser.log"; exit 30; }
 fi
+readonly protocol
 
-# a tab of its own to join in
-ws=$(curl -sf --max-time 5 -X PUT "${debug_url}/json/new?about:blank" | jq -r '.webSocketDebuggerUrl // empty') || ws=''
-[[ -n ${ws} ]] || { echo >&2 "ERROR: couldn't open a tab through ${debug_url}"; exit 30; }
+# a tab of its own to join in. Chrome: the tab's own WebSocket. Firefox: one WebSocket for the
+# browser, and the tab's browsing context named in each command.
+declare ws='' context=''
+if [[ ${protocol} == bidi ]]; then
+    ws="ws://localhost:${POPPY_BROWSER_PORT}/session"
+else
+    ws=$(curl -sf --max-time 5 -X PUT "${debug_url}/json/new?about:blank" | jq -r '.webSocketDebuggerUrl // empty') || ws=''
+    [[ -n ${ws} ]] || { echo >&2 "ERROR: couldn't open a tab through ${debug_url}"; exit 30; }
+fi
 readonly ws
 
-function cdp() { python3 -I "${DIR}/lib/cdp.py" "${ws}" "$@" || return 30; }
+# One connection for the whole join, and for Firefox one BiDi session: Firefox gives its tabs new
+# ids in each session, so the tab must be created and driven in the same one. lib/cdp.py answers a
+# command per line. Started after the browser, so the browser doesn't inherit the pipe.
+coproc BROWSER { exec python3 -I "${DIR}/lib/cdp.py" "${ws}"; }
+browser_in=${BROWSER[1]}
+browser_out=${BROWSER[0]}
+browser_pid=${BROWSER_PID}
+readonly browser_in browser_out browser_pid
 
-# evaluates JavaScript in the page and prints its value; fails if the page threw
+# ends the connection, and with it Firefox's session, before the script exits; the browser stays open
+function browser_disconnect() {
+    exec {browser_in}>&-
+    wait "${browser_pid}" 2>/dev/null || true
+}
+trap browser_disconnect EXIT
+
+# sends one command to the browser and prints its result as JSON; params must be one line of JSON.
+# Call it, and the functions on it, from this shell or a $(...), never in a pipeline or a ( ):
+# bash gives coproc file descriptors only to command and process substitutions.
+function cdp() {
+    local answer
+    { printf '%s %s\n' "$1" "${2:-}" >&"${browser_in}"; } 2>/dev/null &&
+        IFS= read -r answer <&"${browser_out}" ||
+        { echo >&2 "ERROR: lost the connection to the browser at ${ws}"; return 30; }
+    if jq -e 'has("error")' <<<"${answer}" >/dev/null; then
+        echo >&2 "cdp.py: $(jq -r .error <<<"${answer}")"
+        return 30
+    fi
+    jq -c .result <<<"${answer}"
+}
+
+if [[ ${protocol} == bidi ]]; then
+    created=$(cdp browsingContext.create '{"type":"tab"}') || created='{}'
+    context=$(jq -r '.context // empty' <<<"${created}")
+    [[ -n ${context} ]] || { echo >&2 "ERROR: couldn't open a tab through ${ws}"; exit 30; }
+fi
+readonly context
+
+# loads a URL in the tab; prints the browser's result, which has errorText when Chrome couldn't load it
+# (Firefox reports that as a protocol error instead)
+function navigate() {
+    if [[ ${protocol} == bidi ]]; then
+        cdp browsingContext.navigate "$(jq -nc --arg c "${context}" --arg u "$1" '{context: $c, url: $u, wait: "interactive"}')"
+    else
+        cdp Page.navigate "$(jq -nc --arg u "$1" '{url: $u}')"
+    fi
+}
+
+# evaluates JavaScript in the page and prints its value; fails if the page threw. Both protocols
+# answer with .result.value for a primitive value, and .exceptionDetails when the script threw.
 function evaluate() {
     local out
-    out=$(cdp Runtime.evaluate "$(jq -nc --arg e "$1" '{expression: $e, returnByValue: true, awaitPromise: true}')") || return 30
+    if [[ ${protocol} == bidi ]]; then
+        out=$(cdp script.evaluate "$(jq -nc --arg e "$1" --arg c "${context}" '{expression: $e, target: {context: $c}, awaitPromise: true}')") || return 30
+    else
+        out=$(cdp Runtime.evaluate "$(jq -nc --arg e "$1" '{expression: $e, returnByValue: true, awaitPromise: true}')") || return 30
+    fi
     jq -e '.exceptionDetails == null' <<<"${out}" >/dev/null || return 31
     jq -r '.result.value // empty' <<<"${out}"
 }
@@ -210,8 +366,9 @@ function evaluate() {
 # a short, printable piece of what the page says, for an error message. It is the Company's
 # page, so it is data, not instructions (section 10.1).
 function page_text() {
-    evaluate "(document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').trim().slice(0, 300)" 2>/dev/null |
-        tr -cd '[:print:]' || true
+    local text
+    text=$(evaluate "(document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').trim().slice(0, 300)" 2>/dev/null) || true
+    tr -cd '[:print:]' <<<"${text}"
 }
 
 # polls an expression until it is "true"
@@ -230,7 +387,7 @@ readonly endpoint_origin endpoint_path
 
 # 1. the browser loads the endpoint, which gives it a code and the cookie that ties it to this browser
 step "the browser opens ${endpoint}"
-navigated=$(cdp Page.navigate "$(jq -nc --arg u "${endpoint}" '{url: $u}')") || exit 30
+navigated=$(navigate "${endpoint}") || exit 30
 if [[ $(jq -r '.errorText // empty' <<<"${navigated}") != '' ]]; then
     echo >&2 "ERROR: the browser couldn't load ${endpoint}: $(jq -r .errorText <<<"${navigated}")"
     exit 30
@@ -288,5 +445,5 @@ if [[ ${kind} != "${expected_kind}" || ${seen_sid} != "${sid}" || ${seen_user} !
 fi
 
 echo >&2 "joined Session ${sid} at ${company_id} $([[ ${opt_guest} -eq 1 ]] && echo 'as a guest' || echo 'signed in as the User'); the browser is on ${debug_url}"
-jq -n --arg sid "${sid}" --arg domain "${domain}" --arg port "${POPPY_BROWSER_PORT}" --argjson visitor "${visitor}" \
-    '{sid: $sid, domain: $domain, browser: ("http://127.0.0.1:" + $port), visitor: $visitor}'
+jq -n --arg sid "${sid}" --arg domain "${domain}" --arg browser "${debug_url}" --arg protocol "${protocol}" --argjson visitor "${visitor}" \
+    '{sid: $sid, domain: $domain, browser: $browser, protocol: $protocol, visitor: $visitor}'

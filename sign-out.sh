@@ -63,10 +63,19 @@ readonly tokens
 
 [[ -s ${tokens} ]] || { echo >&2 "not signed in at ${domain}"; exit 0; }
 
+# tokens from another client_id (an earlier quick tunnel's host) can't be revoked as this client:
+# that client's metadata is gone, so the Company can't check the assertion. Forget them locally.
+stale=$(tokens_stale_client "${tokens}")
+if [[ -n ${stale} ]]; then
+    rm -f "${tokens}"
+    echo >&2 "removed the tokens for ${stale}, an earlier client_id; they couldn't be revoked, and expire at the Company"
+    exit 0
+fi
+
 issuer=$(jq -r .issuer "${tokens}")
 oidc=$(oidc_bash)
 key=$(assertion_key)
-kid=$("${DIR}/jwt/jwk.sh" -f "${key}" -t)
+kid=$(key_thumbprint "${key}")
 readonly issuer oidc key kid
 
 # RFC 7009 section 2.2: a token that's already invalid also gets HTTP 200, so any 2xx means signed out

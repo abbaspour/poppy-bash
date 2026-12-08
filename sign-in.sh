@@ -46,7 +46,7 @@ USAGE: $0 [-e env] [-d domain] [-u user] -s scopes [-R resource]... [-F callback
         -R resource    # name this resource at sign-in (repeatable; "default" is https://{organization.domain}).
                        # Poppy says not to (section 4.5); default POPPY_SIGN_IN_RESOURCES=${POPPY_SIGN_IN_RESOURCES:-none}
         -F url         # finish a Direct Sign-In with the full callback URL from the browser,
-                       # instead of waiting for web/server.sh to receive it
+                       # instead of waiting for serve.sh to receive it
         -w seconds     # how long to wait for the callback (default ${wait_seconds})
         -C             # copy the sign-in link to the clipboard
         -n             # don't open the browser; only print the link
@@ -143,7 +143,7 @@ readonly host
 key=$(assertion_key)
 readonly key
 [[ -f ${key} ]] || die "missing ${key}; run keys/gen-keys.sh"
-kid=$("${DIR}/jwt/jwk.sh" -f "${key}" -t)
+kid=$(key_thumbprint "${key}")
 readonly kid
 readonly -a assertion=(-k "${kid}" -K "${key}" -A "${CLIENT_ASSERTION_ALG}")
 # the agent authenticates only with its client assertion: -x '' overrides any CLIENT_SECRET an
@@ -200,7 +200,11 @@ jq -e '.sign_in.direct' "${discovery}" >/dev/null || die "${org_name} doesn't of
 
 declare response=''
 
-[[ -n ${AGENT_BASE_URL} ]] || die "AGENT_BASE_URL undefined; Direct Sign-In returns to \${AGENT_BASE_URL}/callback"
+[[ -n ${AGENT_BASE_URL} ]] || die "AGENT_BASE_URL undefined; Direct Sign-In returns to \${AGENT_BASE_URL}/callback (set it, or run make serve for a quick tunnel)"
+# a quick tunnel's host lives only as long as serve.sh: without it, the redirect has nowhere to land
+if [[ -z ${callback_url} && ${POPPY_TUNNEL} == quick ]] && ! serve_alive; then
+    die "the quick tunnel isn't running, so there is no public redirect_uri; run make quick (it gives a new host), then sign in"
+fi
 readonly redirect_uri="${AGENT_BASE_URL%/}/callback"
 
 if [[ -z ${callback_url} ]]; then
@@ -229,44 +233,34 @@ if [[ -z ${callback_url} ]]; then
     echo >&2 "Sign in to ${org_name} (${domain}) and approve: ${scopes}"
     show_link "${authorize_url}"
 
-    # --- wait for web/public/cgi-bin/callback.sh ---
-    callback_file="${POPPY_STATE}/callbacks/${state}.json"
-    echo >&2 "waiting up to ${wait_seconds}s for the redirect to ${redirect_uri} (make serve and make tunnel must be running)"
+    # --- wait for the redirect: oidc-bash cb.sh (served by serve.sh) saves it under .state/callbacks ---
+    echo >&2 "waiting up to ${wait_seconds}s for the redirect to ${redirect_uri} (make serve must be running)"
     echo >&2 "or finish later with: $0 -F '<the URL the browser ends up on>'"
-    declare -i waited=0
-    until [[ -s ${callback_file} ]]; do
-        (( waited >= wait_seconds )) && die "no callback after ${wait_seconds}s; finish with -F, or sign in again"
-        sleep 1
-        waited+=1
-    done
-    callback=$(cat "${callback_file}")
-    rm -f "${callback_file}"
+    declare -a wait_args=(-S "${state}" -D "${POPPY_STATE}/callbacks" -w "${wait_seconds}")
 else
     # --- finish with a callback URL the User pasted ---
     [[ -s ${pending} ]] || die "no pending Direct Sign-In at ${company_id}"
-    query=$(url_part "${callback_url}" query)
-    # the callback URL's query parameters, decoded, as callback.sh would have saved them
-    callback=$(python3 -c 'import json,sys,urllib.parse; print(json.dumps({k: v[0] for k, v in urllib.parse.parse_qs(sys.argv[1]).items()}))' "${query#\?}")
+    declare -a wait_args=(-S "$(jq -r .state "${pending}")" -F "${callback_url}")
 fi
 
 [[ -s ${pending} ]] || die "no pending sign-in; it may have finished already"
 state=$(jq -r .state "${pending}")
 code_verifier=$(jq -r .code_verifier "${pending}")
 
-# --- check the authorization response ---
-[[ $(jq -r '.state // ""' <<<"${callback}") == "${state}" ]] || die "the callback's state isn't this sign-in's"
-# section 4.2, RFC 9207: iss must be the issuer this sign-in started with, also on errors
-cb_iss=$(jq -r '.iss // ""' <<<"${callback}")
-[[ -n ${cb_iss} ]] || die "the callback has no iss; can't tell which authorization server answered (RFC 9207)"
-[[ ${cb_iss} == "${issuer}" ]] || die "the callback's iss '${cb_iss}' isn't ${issuer}; refusing a mixed-up response"
-rm -f "${pending}"
-if [[ -n $(jq -r '.error // ""' <<<"${callback}") ]]; then
+# --- check the authorization response: oidc-bash callback-wait.sh checks state, and that iss is the
+# issuer this sign-in started with, errors included (section 4.2, RFC 9207). Without -L, a missing iss fails.
+declare -i cb_rc=0
+callback=$("${oidc}/callback-wait.sh" "${wait_args[@]}" -I "${issuer}") || cb_rc=$?
+# the sign-in is over after a valid answer, an error included; a timeout or a mismatch leaves it pending for -F
+[[ ${cb_rc} -eq 0 || ${cb_rc} -eq 2 ]] && rm -f "${pending}"
+if [[ ${cb_rc} -eq 2 ]]; then
     err=$(jq -r .error <<<"${callback}")
     [[ ${err} == access_denied ]] && die "the User declined; existing tokens are unchanged (section 4.7)"
     die "sign-in failed: ${err}: $(jq -r '.error_description // ""' <<<"${callback}")"
+elif [[ ${cb_rc} -ne 0 ]]; then
+    die "no valid callback; finish with -F, or sign in again"
 fi
-code=$(jq -r '.code // ""' <<<"${callback}")
-[[ -n ${code} ]] || die "the callback has no code"
+code=$(jq -r .code <<<"${callback}")
 
 # --- exchange the code, with the client assertion (section 4.2) ---
 log "POST token endpoint: authorization_code"
@@ -285,14 +279,16 @@ jq -e '.refresh_token' <<<"${response}" >/dev/null ||
 granted=$(jq -r --arg req "${scopes}" '.scope // $req' <<<"${response}" | normalize_scopes)
 readonly granted
 
+# the replaced refresh token is revoked below, unless it was issued to another client_id (an earlier
+# quick tunnel's): this client can't authenticate for it
 old_refresh_token=''
-[[ -s ${tokens} ]] && old_refresh_token=$(jq -r '.refresh_token // ""' "${tokens}")
+[[ -s ${tokens} && -z $(tokens_stale_client "${tokens}") ]] && old_refresh_token=$(jq -r '.refresh_token // ""' "${tokens}")
 
 now=$(date +%s)
 resources_json=$(printf '%s\n' ${resources[@]+"${resources[@]}"} | jq -R 'select(. != "")' | jq -sc .)
-jq -n --argjson r "${response}" --arg issuer "${issuer}" --arg scope "${granted}" \
+jq -n --argjson r "${response}" --arg issuer "${issuer}" --arg client_id "${CLIENT_ID}" --arg scope "${granted}" \
     --arg at "$(iso_now)" --argjson now "${now}" --argjson resources "${resources_json}" \
-    '{issuer: $issuer, signed_in_at: $at, scope: $scope, refresh_token: $r.refresh_token}
+    '{issuer: $issuer, client_id: $client_id, signed_in_at: $at, scope: $scope, refresh_token: $r.refresh_token}
      + (if ($resources | length) > 0 then {resources: $resources} else {} end) + {
       access_tokens: {default: {access_token: $r.access_token, token_type: ($r.token_type // "Bearer"),
                                 scope: ($r.scope // $scope), expires_at: ($now + ($r.expires_in // 300))}}}' >"${tokens}.tmp"

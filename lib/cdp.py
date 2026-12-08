@@ -4,15 +4,25 @@
 # Date: 2026-11-26
 # License: LGPL 2.1
 #
-# cdp.py: one Chrome DevTools Protocol call, for browser-join.sh. Opens a WebSocket to a page's
-# webSocketDebuggerUrl on this machine, sends one command, prints its "result" as JSON on stdout
-# and exits 0. A protocol error or a failure to connect prints a message on stderr and exits 1.
-# Standard library only: bash can't speak WebSocket, and this keeps websocat out of the setup.
+# cdp.py: remote-protocol calls to the agent's browser, for browser-join.sh, over one WebSocket on
+# this machine. Standard library only: bash can't speak WebSocket, and this keeps websocat out of
+# the setup.
+#   - Chrome DevTools Protocol, to a page's webSocketDebuggerUrl
+#   - WebDriver BiDi (Firefox), to ws://localhost:PORT/session: one session for the connection,
+#     started with session.new and ended with session.end. Firefox gives its tabs new ids in each
+#     session, so a tab must be created and driven in the same one.
 #
+# With only the URL it serves: one command per line on stdin, "METHOD [PARAMS-JSON]", and one
+# JSON line per command on stdout, {"result": ...} or {"error": "..."}. It ends the session and
+# exits at the end of stdin, or with 1 when the connection is lost.
+#   coproc python3 -I cdp.py ws://localhost:9222/session
+#
+# With a method it makes that one call, prints its result as JSON and exits 0; an error is
+# printed on stderr, with exit 1.
 #   python3 -I cdp.py ws://127.0.0.1:9222/devtools/page/ID Page.navigate '{"url":"https://..."}'
 #
 # Run it with -I so the current directory isn't searched for modules. CDP_TIMEOUT (seconds,
-# default 30) bounds the connection and the wait for the answer.
+# default 30) bounds the connection and the wait for each answer.
 ##########################################################################################
 
 import base64
@@ -114,30 +124,77 @@ def receive_message(sock):
             return kind, message
 
 
+class CommandError(Exception):
+    """the browser answered a command with an error; the connection is still good"""
+
+
+def call(sock, id, method, params):
+    """sends one command and returns its result; raises CommandError on a protocol error"""
+    send_frame(sock, 1, json.dumps({"id": id, "method": method, "params": params}).encode())
+    while True:
+        _, raw = receive_message(sock)
+        message = json.loads(raw)
+        if message.get("id") != id:
+            continue  # an event, or another command's answer
+        if "error" in message:
+            error = message["error"]
+            # CDP: {"error": {"code", "message"}}; BiDi: {"error": "code", "message": "..."}
+            detail = error.get("message", error) if isinstance(error, dict) else f"{error}: {message.get('message', '')}"
+            raise CommandError(f"{method}: {detail}")
+        return message.get("result", {})
+
+
+def serve(sock):
+    """answers the commands on stdin, one per line, until its end"""
+    next_id = 10
+    for line in sys.stdin:
+        method, _, raw = line.strip().partition(" ")
+        if not method:
+            continue
+        next_id += 1
+        try:
+            answer = {"result": call(sock, next_id, method, json.loads(raw) if raw else {})}
+        except json.JSONDecodeError as e:
+            answer = {"error": f"{method}: params aren't JSON: {e}"}
+        except CommandError as e:
+            answer = {"error": str(e)}
+        except socket.timeout:
+            # a late answer carries this id, and is skipped as the next command waits for its own
+            answer = {"error": f"{method}: no answer from the browser"}
+        print(json.dumps(answer), flush=True)
+
+
 def main():
-    if len(sys.argv) < 3:
-        fail("usage: cdp.py <ws-url> <method> [params-json]")
-    url, method = sys.argv[1], sys.argv[2]
-    try:
-        params = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
-    except json.JSONDecodeError as e:
-        fail(f"params aren't JSON: {e}")
+    if not 2 <= len(sys.argv) <= 4:
+        fail("usage: cdp.py <ws-url> [<method> [params-json]]")
+    url = sys.argv[1]
+    method = sys.argv[2] if len(sys.argv) > 2 else None
+    bidi = urlparse(url).path == "/session"
     timeout = float(os.environ.get("CDP_TIMEOUT", "30"))
 
     try:
         sock = connect(url, timeout)
-        send_frame(sock, 1, json.dumps({"id": 1, "method": method, "params": params}).encode())
-        while True:
-            _, raw = receive_message(sock)
-            message = json.loads(raw)
-            if message.get("id") != 1:
-                continue  # an event, or another command's answer
-            if "error" in message:
-                fail(f"{method}: {message['error'].get('message', message['error'])}")
-            print(json.dumps(message.get("result", {})))
-            return
-    except (OSError, socket.timeout) as e:
-        fail(f"{method}: {e}")
+        if bidi:
+            call(sock, 1, "session.new", {"capabilities": {}})
+        try:
+            if method is None:
+                serve(sock)
+            else:
+                params = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
+                print(json.dumps(call(sock, 2, method, params)))
+        finally:
+            # Firefox allows one session at a time: end this one, so the next run can start its own
+            if bidi:
+                try:
+                    call(sock, 3, "session.end", {})
+                except (CommandError, OSError, SystemExit):
+                    pass
+    except CommandError as e:
+        fail(str(e))
+    except json.JSONDecodeError as e:
+        fail(f"params aren't JSON: {e}")
+    except OSError as e:
+        fail(f"{method or url}: {e}")
 
 
 if __name__ == "__main__":

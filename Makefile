@@ -1,29 +1,40 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help identity keys jwks cimd serve tunnel check
+.PHONY: help identity keys public serve start stop status tunnel quick check
 
 help:
-	@echo "make identity   # keys + jwks.json + cimd.json"
-	@echo "make serve      # serve web/public on localhost (POPPY_WEB_PORT, default 1990)"
-	@echo "make tunnel     # expose it through the Cloudflare tunnel (see README)"
+	@echo "make identity   # keys + public/jwks.json + public/cimd.json"
+	@echo "make serve      # serve public/ and /callback, with the tunnel POPPY_TUNNEL picks (Ctrl-C stops)"
+	@echo "make tunnel     # the same, through your named Cloudflare tunnel (TUNNEL_ID)"
+	@echo "make quick      # the same, through a quick tunnel: a new *.trycloudflare.com host each run"
+	@echo "make start|stop|status  # the web server in the background"
 	@echo "make check      # shellcheck"
 
-identity: keys jwks cimd
+identity: keys public
 
 keys:
 	./keys/gen-keys.sh
 
-jwks:
-	./keys/build-jwks.sh
-
-cimd:
-	./web/build-cimd.sh
+public:
+	./identity.sh
 
 serve:
-	$(MAKE) -C web server
+	./serve.sh run
 
 tunnel:
-	$(MAKE) -C web tunnel
+	./serve.sh -t named run
+
+quick:
+	./serve.sh -t quick run
+
+start:
+	./serve.sh start
+
+stop:
+	./serve.sh stop
+
+status:
+	./serve.sh status
 
 check:
-	shellcheck --shell bash --severity=warning *.sh jwt/*.sh keys/*.sh web/*.sh web/public/cgi-bin/*.sh lib/common.sh
+	shellcheck --shell bash --severity=warning *.sh keys/*.sh lib/common.sh
