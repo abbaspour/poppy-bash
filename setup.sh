@@ -6,8 +6,8 @@
 # License: LGPL 2.1
 #
 # setup.sh: one-time setup. Checks dependencies, creates .env from env.sample, finds or
-# clones oidc-bash (used for the OAuth steps), creates the agent's keys, and builds
-# jwks.json and cimd.json when AGENT_BASE_URL is set.
+# clones oidc-bash (used for the OAuth steps, JWTs, keys and the web server), creates the agent's
+# keys, and builds public/jwks.json, and public/cimd.json when AGENT_BASE_URL is set.
 ##########################################################################################
 
 set -ueo pipefail
@@ -39,10 +39,10 @@ while getopts ":h" opt; do
 done
 
 (( BASH_VERSINFO[0] >= 4 )) || { echo >&2 "error: bash 4 or later required (macOS: brew install bash)"; exit 3; }
-for cmd in curl jq openssl xxd python3 git; do
+for cmd in curl jq openssl xxd python3 git lighttpd cloudflared; do
     command -v "${cmd}" >/dev/null || { echo >&2 "error: ${cmd} not found"; exit 3; }
 done
-for cmd in cloudflared shellcheck gum; do
+for cmd in shellcheck gum; do
     command -v "${cmd}" >/dev/null || echo >&2 "note: ${cmd} not found (optional)"
 done
 
@@ -65,11 +65,8 @@ else
     fi
     echo >&2 "oidc-bash: ${OIDC_BASH_DIR} (set OIDC_BASH_DIR=vendor/oidc-bash in .env)"
 fi
+export OIDC_BASH_DIR
+oidc_check
 
 "${POPPY_HOME}/keys/gen-keys.sh"
-"${POPPY_HOME}/keys/build-jwks.sh"
-if [[ -n ${AGENT_BASE_URL} && ${AGENT_BASE_URL} != https://agent.example.dev ]]; then
-    "${POPPY_HOME}/web/build-cimd.sh"
-else
-    echo >&2 "set AGENT_BASE_URL in .env, then run: web/build-cimd.sh"
-fi
+"${POPPY_HOME}/identity.sh"

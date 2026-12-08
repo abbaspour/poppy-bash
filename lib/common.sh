@@ -27,12 +27,26 @@ export POPPY_ENV_FILE
 : "${POPPY_IMPLEMENTED_VERSION:=1.0}"           # protocol version this agent implements (section 3.4)
 : "${POPPY_DELEGATION_TTL:=3600}"               # delegation lifetime in seconds, at most 86400 (section 5.2)
 : "${POPPY_DEV_ALLOW_HTTP:=0}"                  # 1 = allow http://localhost for local testing only (section 3)
-: "${AGENT_BASE_URL:=}"                         # public HTTPS base of web/public, eg. the tunnel host
-: "${CLIENT_ID:=${AGENT_BASE_URL:+${AGENT_BASE_URL}/cimd.json}}"
+: "${POPPY_PUBLIC:=${POPPY_HOME}/public}"      # served at AGENT_BASE_URL: cimd.json, jwks.json
+: "${POPPY_WEB_PORT:=1990}"                     # local port of the web server (serve.sh)
+: "${TUNNEL_ID:=}"
+# how serve.sh exposes public/: named (your Cloudflare tunnel, TUNNEL_ID), quick (a throwaway
+# *.trycloudflare.com host, no account) or none. Default: named when TUNNEL_ID is set, else quick.
+: "${POPPY_TUNNEL:=$([[ -n ${TUNNEL_ID} ]] && echo named || echo quick)}"
+: "${AGENT_BASE_URL:=}"                         # public HTTPS base of public/, eg. the tunnel host
+# a quick tunnel has a new host on every run: serve.sh writes the current one here, and only that counts
+if [[ ${POPPY_TUNNEL} == quick ]]; then
+    AGENT_BASE_URL=''
+    [[ -s "${POPPY_STATE}/agent-base-url" ]] && AGENT_BASE_URL=$(cat "${POPPY_STATE}/agent-base-url")
+    CLIENT_ID=''
+fi
+: "${CLIENT_ID:=${AGENT_BASE_URL:+${AGENT_BASE_URL%/}/cimd.json}}"
 : "${AGENT_EC_KEY:=${POPPY_HOME}/keys/agent-ec-private.pem}"     # signs delegations (and ES256 assertions)
 : "${AGENT_RSA_KEY:=${POPPY_HOME}/keys/agent-rsa-private.pem}"   # signs PS256/RS256 client assertions
 : "${CLIENT_ASSERTION_ALG:=ES256}"
 : "${COMPANY_DOMAIN:=}"
+: "${PROXY:=}"                                  # proxy for every curl request, eg. socks5h://localhost:9050
+export PROXY
 
 # --- encoding ---
 function b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
@@ -104,6 +118,18 @@ function curl_protos() {
     if [[ ${POPPY_DEV_ALLOW_HTTP} == 1 ]]; then echo "=http,https"; else echo "=https"; fi
 }
 
+# curl through PROXY when set. --proxy beats any *_proxy variables in the environment; loopback
+# (the local web server, the agent's Chrome) stays direct. Exported, so the bash scripts this
+# runs, oidc-bash's included, use it too.
+function curl() {
+    if [[ -n ${PROXY:-} ]]; then
+        command curl --proxy "${PROXY}" --noproxy 'localhost,127.0.0.1,::1' "$@"
+    else
+        command curl "$@"
+    fi
+}
+export -f curl
+
 # --- Company and User state ---
 # the Company domain: explicit argument, else COMPANY_DOMAIN, else the last one discovered
 function resolve_domain() {
@@ -143,8 +169,27 @@ function oidc_bash() {
     local _dir=${OIDC_BASH_DIR:-../oidc-bash}
     [[ ${_dir} == /* ]] || _dir="${POPPY_HOME}/${_dir}"
     [[ -x "${_dir}/authorize.sh" ]] || die "oidc-bash not found at ${_dir}; run setup.sh or set OIDC_BASH_DIR"
+    # callback-wait.sh came with the JWS signer, JWK, JWKS, CIMD and web server changes poppy-bash uses
+    [[ -x "${_dir}/callback-wait.sh" ]] || die "oidc-bash at ${_dir} is too old (no callback-wait.sh); update it, then run setup.sh"
     echo "${_dir}"
 }
+
+# oidc_check: names every oidc-bash script or flag poppy-bash needs that ${OIDC_BASH_DIR} lacks
+function oidc_check() {
+    local _dir _f _missing=()
+    _dir=$(oidc_bash)
+    for _f in jwt/sign.sh jwt/jwk.sh jwt/decode-jws.sh ca/build-jwks.sh client/build-cimd.sh web/server.sh web/tunnel.sh callback-wait.sh \
+        authorize.sh code-exchange.sh refresh.sh revoke-refresh-token.sh; do
+        [[ -x "${_dir}/${_f}" ]] || _missing+=("${_f}")
+    done
+    grep -q 'opt_thumbprint' "${_dir}/ca/build-jwks.sh" 2>/dev/null || _missing+=("ca/build-jwks.sh -T")
+    grep -q 'OIDC_BASH_CALLBACK_DIR' "${_dir}/web/public/cgi-bin/cb.sh" 2>/dev/null || _missing+=("cb.sh spool mode")
+    grep -q 'both)' "${_dir}/jwt/decode-jws.sh" 2>/dev/null || _missing+=("jwt/decode-jws.sh -a")
+    [[ ${#_missing[@]} -eq 0 ]] || die "oidc-bash at ${_dir} is missing: ${_missing[*]}"
+}
+
+# RFC 7638 thumbprint of a key: the kid of every key this agent publishes or delegates
+function key_thumbprint() { "$(oidc_bash)/jwt/jwk.sh" -f "$1" -t; }
 
 # the key that signs client assertions (section 4.1): the EC key for ES256, the RSA key otherwise
 function assertion_key() {
@@ -165,6 +210,23 @@ function issuer_host() { url_part "$1" authority; }
 
 # refresh and access tokens for this User at this Company; one account per User and Company
 function tokens_file() { echo "$(company_dir "$1")/tokens.json"; }
+
+# the client_id a tokens file was issued to, when it isn't this agent's current CLIENT_ID (which
+# happens when a quick tunnel's host changes); nothing when it matches, or the file predates the field
+function tokens_stale_client() {
+    local _c
+    _c=$(jq -r '.client_id // ""' "$1" 2>/dev/null) || return 0
+    [[ -n ${_c} && ${_c} != "${CLIENT_ID}" ]] && echo "${_c}"
+    return 0
+}
+
+# the web server (serve.sh): pid file, and whether it is running
+function serve_pid_file() { echo "${POPPY_STATE}/web.pid"; }
+function serve_alive() {
+    local _f
+    _f=$(serve_pid_file)
+    [[ -s ${_f} ]] && kill -0 "$(cat "${_f}")" 2>/dev/null
+}
 
 # copies stdin to the clipboard; fails when there's no clipboard tool
 function copy_to_clipboard() {

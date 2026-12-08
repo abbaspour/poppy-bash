@@ -90,15 +90,20 @@ declare -i renew=${opt_new}
 if [[ ! -s ${dlg_dir}/delegation.jwt || ! -s ${dlg_dir}/key.pem ]]; then
     renew=1
 else
-    exp=$(IFS=. read -r _ p _ <"${dlg_dir}/delegation.jwt"; b64url_decode "${p}" | jq -r .exp)
-    (( exp - now < 120 )) && renew=1
+    claims_now=$(IFS=. read -r _ p _ <"${dlg_dir}/delegation.jwt"; b64url_decode "${p}")
+    (( $(jq -r .exp <<<"${claims_now}") - now < 120 )) && renew=1
+    # a delegation is from one client_id; a new one (eg. a quick tunnel's new host) needs a new delegation
+    if [[ $(jq -r .iss <<<"${claims_now}") != "${CLIENT_ID}" ]]; then
+        [[ ${opt_verbose} -eq 1 ]] && echo >&2 "the delegation is from another client_id; issuing a new one"
+        renew=1
+    fi
 fi
 
 if [[ ${renew} -eq 1 ]]; then
     openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "${dlg_dir}/key.pem.new" 2>/dev/null
 
-    cnf_jwk=$("${DIR}/jwt/jwk.sh" -f "${dlg_dir}/key.pem.new")
-    root_kid=$("${DIR}/jwt/jwk.sh" -f "${AGENT_EC_KEY}" -t)
+    cnf_jwk=$("$(oidc_bash)/jwt/jwk.sh" -f "${dlg_dir}/key.pem.new")
+    root_kid=$(key_thumbprint "${AGENT_EC_KEY}")
 
     header=$(jq -cn --arg kid "${root_kid}" '{alg: "ES256", typ: "poppy-delegation+jwt", kid: $kid}')
     claims=$(jq -cn \
@@ -109,12 +114,12 @@ if [[ ${renew} -eq 1 ]]; then
         --arg jti "$(rand_id)" \
         '{iss: $iss, cnf: {jwk: $jwk}, iat: $iat, exp: $exp, jti: $jti}')
 
-    "${DIR}/jwt/sign.sh" -f "${AGENT_EC_KEY}" -H "${header}" -P "${claims}" >"${dlg_dir}/delegation.jwt.new"
+    "$(oidc_bash)/jwt/sign.sh" -f "${AGENT_EC_KEY}" -H "${header}" -P "${claims}" >"${dlg_dir}/delegation.jwt.new"
     mv "${dlg_dir}/key.pem.new" "${dlg_dir}/key.pem"
     mv "${dlg_dir}/delegation.jwt.new" "${dlg_dir}/delegation.jwt"
     [[ ${opt_verbose} -eq 1 ]] && echo >&2 "issued a new delegation, valid for ${POPPY_DELEGATION_TTL}s"
 fi
 
-[[ ${opt_verbose} -eq 1 ]] && "${DIR}/jwt/decode.sh" "$(cat "${dlg_dir}/delegation.jwt")" >&2
+[[ ${opt_verbose} -eq 1 ]] && "$(oidc_bash)/jwt/decode-jws.sh" -a "$(cat "${dlg_dir}/delegation.jwt")" >&2
 
 echo "${dlg_dir}"

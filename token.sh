@@ -79,6 +79,13 @@ tokens=$(tokens_file "${company_id}")
 readonly tokens
 
 [[ -s ${tokens} ]] || { echo >&2 "not signed in at ${domain}; run sign-in.sh"; exit 21; }
+# tokens are bound to the client that got them; a refresh as another client_id would only fail
+stale=$(tokens_stale_client "${tokens}")
+if [[ -n ${stale} ]]; then
+    echo >&2 "not signed in at ${domain} as this agent: the tokens are for ${stale}, but the client_id is now ${CLIENT_ID}"
+    echo >&2 "(a quick tunnel gets a new host on every run); run sign-in.sh again"
+    exit 21
+fi
 
 function log() { [[ ${opt_verbose} -eq 1 ]] && echo >&2 "> $*"; return 0; }
 
@@ -111,7 +118,7 @@ readonly issuer
 
 oidc=$(oidc_bash)
 key=$(assertion_key)
-kid=$("${DIR}/jwt/jwk.sh" -f "${key}" -t)
+kid=$(key_thumbprint "${key}")
 readonly oidc key kid
 
 # -x '': the agent authenticates only with its client assertion, whatever an oidc-bash .env says

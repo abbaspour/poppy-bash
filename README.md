@@ -16,15 +16,20 @@ step, explains itself in `-h`, and cites the spec sections it implements.
 | 1     | Agent identity (CIMD, JWKS), discovery (section 3), User IDs, Sessions, delegated keys, Session JWTs (section 5), signed-out API calls (section 7) | done    |
 | 2     | Direct Sign-In (section 4.2), refresh, sign-out, signed-in API calls; uses oidc-bash                                | done    |
 | 3     | Tasks and feedback (section 9), conversations (section 8)                                                                                   | done    |
-| 4     | Browser join (section 6): the agent's own Chrome joins a Session, signed out or signed in                                            | done    |
+| 4     | Browser join (section 6): the agent's own browser joins a Session, signed out or signed in                                           | done    |
 
 ## Requirements
 
-bash 4+, curl, jq, openssl, xxd, python3, git. You also need `cloudflared` to expose the agent's
-metadata and `shellcheck` for `make check`. `browser-join.sh` needs Chrome or Chromium; it talks to
-it with `lib/cdp.py`, which uses only Python's standard library.
+bash 4+, curl, jq, openssl, xxd, python3, git, [lighttpd](https://www.lighttpd.net/) 1.4.60+ and
+`cloudflared` (`brew install lighttpd cloudflared`), which serve and expose the agent's metadata,
+and `shellcheck` for `make check`. `browser-join.sh` needs Chrome, Chromium or Firefox; it talks to
+it with `lib/cdp.py` (DevTools for Chrome, WebDriver BiDi for Firefox), which uses only Python's standard library.
 
-Sign-in uses [oidc-bash](https://github.com/abbaspour/oidc-bash) for the OAuth requests.
+[oidc-bash](https://github.com/abbaspour/oidc-bash) does everything that isn't specific to Poppy:
+the OAuth requests, signing JWTs (`jwt/sign.sh`), JWKs and thumbprints (`jwt/jwk.sh`), `jwks.json`
+(`ca/build-jwks.sh`), `cimd.json` (`client/build-cimd.sh`), the web server
+(`web/server.sh`), the tunnel (`web/tunnel.sh`), and the redirect_uri (`cb.sh` and `callback-wait.sh`). poppy-bash adds Poppy's
+rules and documents on top.
 `setup.sh` finds it at `OIDC_BASH_DIR` (default `../oidc-bash`), or clones it into `vendor/`.
 poppy-bash passes oidc-bash everything as flags and sets `OIDC_BASH_NO_DOTENV=1`, so oidc-bash's
 own `.env` never mixes into a Poppy sign-in. It also passes `-x ''` and `-r ''` explicitly, so no
@@ -35,23 +40,34 @@ oidc-bash needs GNU coreutils on `PATH`.
 
 The Personal Agent's `client_id` is an HTTPS URL that returns its client metadata document
 (section 4.1). Companies fetch it, and the `jwks_uri` it names, to verify the agent's signatures. So
-`web/public/` has to be reachable from the internet. This repo uses a Cloudflare tunnel for that.
+`public/` has to be reachable from the internet. `make serve` does that with a Cloudflare tunnel:
+it runs oidc-bash `web/server.sh`, which serves `public/` with lighttpd on 127.0.0.1, and
+oidc-bash `web/tunnel.sh`, which starts `cloudflared` and checks that `cimd.json` and `jwks.json`
+answer through the tunnel. Ctrl-C (or `./serve.sh stop`) stops both. There are two kinds of tunnel (`POPPY_TUNNEL`):
+
+- **named** (recommended): your own tunnel and hostname, so the `client_id` stays the same.
+- **quick**: no Cloudflare account. Each run gets a random `https://<words>.trycloudflare.com`
+  host. `serve.sh` writes it to `.state/agent-base-url` and rebuilds `cimd.json` for it, so the
+  `client_id` changes on every run. Companies then see a new agent: sign in again after each restart.
+  `token.sh` and `sign-out.sh` notice tokens issued to an earlier `client_id`, and `delegation.sh`
+  replaces a delegation from one. Fine for a first try; use a named tunnel to keep sign-ins.
+
+With a named tunnel:
 
 1. Create a tunnel: Cloudflare dashboard > Networking > Tunnels > Create tunnel, with a public
    hostname such as `agent.abbaspour.net` pointing at `http://localhost:1990`.
 2. Run `./setup.sh`. It creates `.env` from `env.sample`.
 3. Edit `.env`. Set `AGENT_BASE_URL=https://agent.abbaspour.net`, and set `TUNNEL_ID` and
-   `TUNNEL_HOSTNAME`. Put the tunnel token in `web/.tunnel-token`.
-4. Run `./setup.sh` again. It creates the keys in `keys/`, then writes `web/public/jwks.json` and
-   `web/public/cimd.json`.
-5. Serve the files and open the tunnel, each in its own terminal:
+   `TUNNEL_HOSTNAME`. Put the tunnel token in `.tunnel-token`.
+4. Run `./setup.sh` again. It checks oidc-bash, creates the keys in `keys/`, then writes
+   `public/jwks.json` and `public/cimd.json`.
+5. Run `make serve` (or `make start` for the background, then `make stop`). It prints
+   `the agent is public at https://agent.abbaspour.net` once the documents answer through the tunnel.
 
-   ```bash
-   make serve
-   make tunnel
-   ```
+With a quick tunnel, skip steps 1 and 3 and run `make quick`.
 
-6. Check that `https://agent.abbaspour.net/cimd.json` returns the document.
+The tunnel needs outbound access to Cloudflare's edge on port 7844 (QUIC/UDP, or HTTP/2 over TCP).
+Some corporate networks and VPNs block it. Cloudflare answers 530 for the hostname when that happens.
 
 The agent has two long-lived keys, and both are published in `jwks.json`:
 
@@ -69,9 +85,10 @@ Companies decide which Personal Agents they accept (section 4.1). An issuer that
 or import the agent once under Applications > Create Application > Import from URL. Auth0 treats
 CIMD clients as third-party applications, so the client also needs a grant for the Company's API.
 
-Direct Sign-In returns the browser to `${AGENT_BASE_URL}/callback`. `web/server.sh` routes that to
-[`web/public/cgi-bin/callback.sh`](./web/public/cgi-bin/callback.sh), which hands the response to
-the waiting `sign-in.sh`. Keep `make serve` and `make tunnel` running while signing in.
+Direct Sign-In returns the browser to `${AGENT_BASE_URL}/callback`. oidc-bash `web/server.sh -S`
+runs `cb.sh` for it, which saves the response under `.state/callbacks/`. `sign-in.sh` waits for it
+with oidc-bash `callback-wait.sh`, which checks `state` and that `iss` is the Company's issuer
+(RFC 9207). Keep `make serve` running while signing in.
 
 ## Walkthrough
 
@@ -107,7 +124,7 @@ the waiting `sign-in.sh`. Keep `make serve` and `make tunnel` running while sign
 #    waits for the redirect to ${AGENT_BASE_URL}/callback.
 ./sign-in.sh -s orders:read,orders:write       # -C also copies the link; -n doesn't open the browser
 # -R default names the Company's resource at sign-in, for issuers that need one (see below)
-# if the redirect didn't reach web/server.sh, paste the URL the browser ended up on:
+# if the redirect didn't reach serve.sh, paste the URL the browser ended up on:
 #   ./sign-in.sh -F 'https://agent.abbaspour.net/callback?code=...&state=...&iss=...'
 
 # 8. Signed-in calls: the same Session, now with an access token. The cart filled signed out
@@ -148,13 +165,14 @@ the waiting `sign-in.sh`. Keep `make serve` and `make tunnel` running while sign
 ./chat.sh -o                                           # signed out, even if you have tokens
 ./chat.sh <cid>                                        # pick up a conversation this agent started
 
-# 12c. Browse the Company's website in this Session (section 6). The agent's own Chrome, with its own
+# 12c. Browse the Company's website in this Session (section 6). The agent's own browser, with its own
 #      profile under .state/, joins the Session and stays open for you to browse with. The script
 #      checks that the website sees this Session, and prints who it sees.
 ./browser-join.sh -g                                   # as a guest, signed out
 ./sign-in.sh -s orders:read,poppy:browser-sign-in      # a signed-in join needs this scope (section 6)
 ./browser-join.sh                                      # signed in: the website sees the User, with the agent acting for them
 ./browser-join.sh -H -v                                # headless, and show each step
+./browser-join.sh -g -B ~/Applications/Firefox.app/Contents/MacOS/firefox   # Firefox instead of Chrome
 
 # 12d. One Session at the APIs and the website (section 6). Join as a guest, then fill the cart through the
 #      API. The joined browser's /cart shows the same cart, and /orders refuses a guest. Ending the
@@ -171,7 +189,8 @@ the waiting `sign-in.sh`. Keep `make serve` and `make tunnel` running while sign
 ```
 
 The Session JWT that `poppy-curl.sh` sends with each request looks like this
-(`./jwt/decode.sh -D <jwt>` shows the delegation too):
+(`$OIDC_BASH_DIR/jwt/decode-jws.sh -a <jwt>` decodes it; for the delegation inside, pipe
+`decode-jws.sh -H <jwt> | jq -r .poppy_dlg` into `decode-jws.sh -a`):
 
 ```json
 {
@@ -195,10 +214,8 @@ The Session JWT that `poppy-curl.sh` sends with each request looks like this
 |----------------------------------------------------------------------|------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | [`setup.sh`](./setup.sh)                                             |                  | Checks dependencies, creates `.env`, finds or clones oidc-bash, creates keys, JWKS and CIMD                                                                                                                                                                                                  |
 | [`keys/gen-keys.sh`](./keys/gen-keys.sh)                             | section 4.1             | Creates the agent's EC and RSA keys                                                                                                                                                                                                                                                          |
-| [`keys/build-jwks.sh`](./keys/build-jwks.sh)                         | section 4.1             | Writes `web/public/jwks.json`, with each `kid` set to the key's RFC 7638 thumbprint                                                                                                                                                                                                          |
-| [`web/build-cimd.sh`](./web/build-cimd.sh)                           | section 4.1             | Writes `web/public/cimd.json`. Its `client_id`, `jwks_uri` and `redirect_uris` are all on `AGENT_BASE_URL`                                                                                                                                                                                   |
-| [`web/server.sh`](./web/server.sh)                                   |                  | Serves `web/public`, and routes `/callback` to `cgi-bin/callback.sh`                                                                                                                                                                                                                         |
-| [`web/public/cgi-bin/callback.sh`](./web/public/cgi-bin/callback.sh) | section 4.2             | The Direct Sign-In `redirect_uri`: saves the authorization response for `sign-in.sh`                                                                                                                                                                                                         |
+| [`identity.sh`](./identity.sh) | section 4.1 | Writes `public/jwks.json` (each `kid` the key's RFC 7638 thumbprint) and `public/cimd.json` (`client_id`, `jwks_uri` and `redirect_uris` all on `AGENT_BASE_URL`), with oidc-bash `ca/build-jwks.sh -T` and `client/build-cimd.sh` |
+| [`serve.sh`](./serve.sh) | section 4.1, section 4.2 | `run`, `start`, `stop`, `status`: serves `public/` and the `/callback` redirect_uri through oidc-bash `web/server.sh` (lighttpd) and `web/tunnel.sh`, with a named or quick Cloudflare tunnel |
 | [`discover.sh`](./discover.sh)                                       | section 3, section 3.2, section 3.4   | Runs discovery and its checks, chooses a version, and caches a summary in `.cache/<domain>/discovery.json`                                                                                                                                                                                   |
 | [`user.sh`](./user.sh)                                               | section 5.1             | Gets or creates the User ID, and an optional Agent ID with `-A`                                                                                                                                                                                                                              |
 | [`session.sh`](./session.sh)                                         | section 5, section 5.5         | `new`, `current`, `list`, `use <sid>`, `end [sid]`                                                                                                                                                                                                                                           |
@@ -211,12 +228,9 @@ The Session JWT that `poppy-curl.sh` sends with each request looks like this
 | [`feedback.sh`](./feedback.sh)                                       | section 9.3             | Reports a task that couldn't be done to the Session's `feedback.endpoint`. Refuses tasks the Company lists as excluded, and shows an alternative when the Company answers with one |
 | [`converse.sh`](./converse.sh)                                       | section 8               | `start`, `send`, `read`, `handoff`, `cancel`, `close`, `direct`, `list`. Request IDs make retries safe. Keeps a cursor and skips events already handled. Prints `authorization` and `user_requested` events with the command to run next. `-H` for the User's own words, `-L/-Z/-U` for context |
 | [`chat.sh`](./chat.sh)                                               | section 8               | A text chat on top of `converse.sh -J`. Your first message starts the conversation. `authorization` events offer to sign in and send the message again; `user_requested` events offer a Direct Conversation, where what you type is the User's own words. `/handoff`, `/wait`, `/close`, `/new`, `/out`, `/help`… Uses [gum](https://github.com/charmbracelet/gum) when installed, `-P` for plain `read` with history |
-| [`browser-join.sh`](./browser-join.sh)                               | section 6               | Joins the agent's own Chrome to a Session. The browser loads `web.browser_session_endpoint` and the script reads its one-time code (never printed), authorizes it with `poppy-curl.sh` (Session header, plus the access token unless `-g`), has the browser submit the form, and waits for the website's login to finish. Then it asks the website who is visiting and checks it sees this Session, as a guest or signed in. Drives Chrome over DevTools with `lib/cdp.py` |
+| [`browser-join.sh`](./browser-join.sh)                               | section 6               | Joins the agent's own browser to a Session. The browser loads `web.browser_session_endpoint` and the script reads its one-time code (never printed), authorizes it with `poppy-curl.sh` (Session header, plus the access token unless `-g`), has the browser submit the form, and waits for the website's login to finish. Then it asks the website who is visiting and checks it sees this Session, as a guest or signed in. Drives Chrome over DevTools, or Firefox over WebDriver BiDi, with `lib/cdp.py` |
 | [`sign-out.sh`](./sign-out.sh)                                       | section 4.6, section 5.5       | Revokes the refresh token; the Sessions continue signed out                                                                                                                                                                                                                                  |
-| [`jwt/session-jwt.sh`](./jwt/session-jwt.sh)                         | section 5.2             | Low-level Session JWT signer                                                                                                                                                                                                                                                                 |
-| [`jwt/sign.sh`](./jwt/sign.sh)                                       |                  | Signs JWTs with openssl: ES256, RS256, PS256, PS384                                                                                                                                                                                                                                          |
-| [`jwt/jwk.sh`](./jwt/jwk.sh)                                         | RFC 7638         | Prints a key's public JWK or thumbprint                                                                                                                                                                                                                                                      |
-| [`jwt/decode.sh`](./jwt/decode.sh)                                   |                  | Decodes a JWT, and with `-D` also its delegation                                                                                                                                                                                                                                             |
+| [`session-jwt.sh`](./session-jwt.sh) | section 5.2 | Low-level Session JWT signer, on oidc-bash `jwt/sign.sh` |
 
 ### `poppy-curl.sh` exit codes
 
@@ -291,11 +305,13 @@ Everything is kept under `.state/` (User IDs, Sessions, delegated keys, tokens) 
 .cache/<domain>/{poppy,protected-resource,authorization-server,openapi-*,discovery}.json
 .state/current-domain
 .state/callbacks/<state>.json                   # a Direct Sign-In response, until sign-in.sh takes it
+.state/agent-base-url                           # the current quick tunnel's host (POPPY_TUNNEL=quick)
+.state/web.{pid,url,log}, web-access.log        # serve.sh
 .state/users/<POPPY_USER>/<company identifier>/user.json
                                               /sessions/<sid>.json
                                               /current-session
                                               /delegation/{key.pem,delegation.jwt}
-                                              /tokens.json            # refresh token, access tokens
+                                              /tokens.json            # refresh token, access tokens, the client_id they're for
                                               /pending-sign-in.json   # state and PKCE verifier
                                               /sessions/<sid>.tasks.json   # the Session's tasks response (section 9)
                                               /conversations/<cid>.json    # cursor and event ids handled (section 8.5)
@@ -319,7 +335,7 @@ You can run this against a Company on `http://localhost`, such as
 AGENT_BASE_URL=http://localhost:1990
 POPPY_DEV_ALLOW_HTTP=1
 
-./web/build-cimd.sh && make serve        # agent metadata on http://localhost:1990
+./identity.sh && ./serve.sh -t none     # agent metadata on http://127.0.0.1:1990, no tunnel
 ./discover.sh -d localhost:8787          # the Company under `make dev`
 ./api.sh call GET /session
 ```

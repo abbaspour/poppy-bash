@@ -10,7 +10,8 @@
 #   claims  {iss, aud, sid, sub, [agent_id], htm, htu, iat, jti, [ath]}
 # htu is the request URL without query or fragment. ath, the hash of the access token, is
 # present only on signed-in requests. This is a low-level signer: poppy-curl.sh fills in the
-# identity from the Session and the delegation from delegation.sh.
+# identity from the Session and the delegation from delegation.sh. The JWS itself is made by
+# oidc-bash jwt/sign.sh.
 ##########################################################################################
 
 set -ueo pipefail
@@ -19,8 +20,8 @@ DIR="${BASH_SOURCE[0]%/*}"
 [ "$DIR" = "${BASH_SOURCE[0]}" ] && DIR="."
 readonly DIR
 
-# shellcheck source=../lib/common.sh
-. "${DIR}/../lib/common.sh"
+# shellcheck source=lib/common.sh
+. "${DIR}/lib/common.sh"
 
 command -v openssl >/dev/null || { echo >&2 "error: openssl not found"; exit 3; }
 command -v jq >/dev/null || { echo >&2 "error: jq not found"; exit 3; }
@@ -77,7 +78,7 @@ done
 
 delegation=$(cat "${dlg_file}")
 readonly delegation
-kid=$("${DIR}/jwk.sh" -f "${key}" -t)
+kid=$(key_thumbprint "${key}")
 readonly kid
 htu=$(url_htu "${url}") || die "can't parse URL: ${url}"
 readonly htu
@@ -107,4 +108,4 @@ claims=$(jq -cn \
      + (if $ath != "" then {ath: $ath} else {} end)')
 readonly claims
 
-"${DIR}/sign.sh" -f "${key}" -H "${header}" -P "${claims}"
+"$(oidc_bash)/jwt/sign.sh" -f "${key}" -H "${header}" -P "${claims}"

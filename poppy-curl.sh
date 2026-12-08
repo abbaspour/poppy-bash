@@ -158,7 +158,7 @@ readonly sub agent_id poppy_version poppy_extensions agent
 dlg_dir=$("${DIR}/delegation.sh" -d "${domain}" -u "${POPPY_USER}")
 readonly dlg_dir
 
-session_jwt=$("${DIR}/jwt/session-jwt.sh" \
+session_jwt=$("${DIR}/session-jwt.sh" \
     -i "${CLIENT_ID}" -a "${company_id}" -s "${sid}" -S "${sub}" ${agent_id:+-g "${agent_id}"} \
     -m "${method}" -u "${url}" ${token:+-t "${token}"} \
     -k "${dlg_dir}/key.pem" -D "${dlg_dir}/delegation.jwt")
@@ -173,7 +173,7 @@ if [[ ${opt_verbose} -eq 1 ]]; then
     echo >&2 "> ${method} ${url}"
     echo >&2 "> Poppy-Version: ${poppy_version}${poppy_extensions:+  Poppy-Extensions: ${poppy_extensions}}"
     [[ -n ${token} ]] && echo >&2 "> Authorization: Bearer ${token:0:12}..."
-    "${DIR}/jwt/decode.sh" "${session_jwt}" | jq -c '{header: (.header | .poppy_dlg = "…"), payload}' >&2
+    "$(oidc_bash)/jwt/decode-jws.sh" -a "${session_jwt}" | jq -c '{header: (.header | .poppy_dlg = "…"), payload}' >&2
 fi
 
 resp_headers=$(mktemp)
